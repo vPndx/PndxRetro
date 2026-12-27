@@ -1,0 +1,20 @@
+# Build directories
+build/
+build-*/
+out/
+cmake-build-*/
+
+# IDE & OS
+.DS_Store
+.vscode/
+.idea/
+*.user
+*.swp
+.cache/
+compile_commands.json
+
+# Secrets & local runtime data
+.env
+.env.*
+!.env.example
+*.log
