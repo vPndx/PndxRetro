@@ -12,6 +12,31 @@ extern "C" {
 
 #define PNDX_RETRO_DEVICE_NONE   0
 #define PNDX_RETRO_DEVICE_JOYPAD 1
+#define PNDX_RETRO_DEVICE_ANALOG 5
+
+#define PNDX_RETRO_DEVICE_ID_JOYPAD_B      0
+#define PNDX_RETRO_DEVICE_ID_JOYPAD_Y      1
+#define PNDX_RETRO_DEVICE_ID_JOYPAD_SELECT 2
+#define PNDX_RETRO_DEVICE_ID_JOYPAD_START  3
+#define PNDX_RETRO_DEVICE_ID_JOYPAD_UP     4
+#define PNDX_RETRO_DEVICE_ID_JOYPAD_DOWN   5
+#define PNDX_RETRO_DEVICE_ID_JOYPAD_LEFT   6
+#define PNDX_RETRO_DEVICE_ID_JOYPAD_RIGHT  7
+#define PNDX_RETRO_DEVICE_ID_JOYPAD_A      8
+#define PNDX_RETRO_DEVICE_ID_JOYPAD_X      9
+#define PNDX_RETRO_DEVICE_ID_JOYPAD_L      10
+#define PNDX_RETRO_DEVICE_ID_JOYPAD_R      11
+#define PNDX_RETRO_DEVICE_ID_JOYPAD_L2     12
+#define PNDX_RETRO_DEVICE_ID_JOYPAD_R2     13
+#define PNDX_RETRO_DEVICE_ID_JOYPAD_L3     14
+#define PNDX_RETRO_DEVICE_ID_JOYPAD_R3     15
+
+#define PNDX_RETRO_DEVICE_INDEX_ANALOG_LEFT  0
+#define PNDX_RETRO_DEVICE_INDEX_ANALOG_RIGHT 1
+#define PNDX_RETRO_DEVICE_ID_ANALOG_X        0
+#define PNDX_RETRO_DEVICE_ID_ANALOG_Y        1
+
+#define PNDX_RETRO_MEMORY_SAVE_RAM 0
 
 #define PNDX_RETRO_ENVIRONMENT_SET_ROTATION               1
 #define PNDX_RETRO_ENVIRONMENT_GET_OVERSCAN               2
@@ -21,17 +46,38 @@ extern "C" {
 #define PNDX_RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY       9
 #define PNDX_RETRO_ENVIRONMENT_SET_PIXEL_FORMAT           10
 #define PNDX_RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS      11
+#define PNDX_RETRO_ENVIRONMENT_SET_HW_RENDER              14
 #define PNDX_RETRO_ENVIRONMENT_GET_VARIABLE               15
 #define PNDX_RETRO_ENVIRONMENT_SET_VARIABLES              16
 #define PNDX_RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE        17
 #define PNDX_RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME        18
+#define PNDX_RETRO_ENVIRONMENT_GET_LOG_INTERFACE          27
 #define PNDX_RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY         31
 #define PNDX_RETRO_ENVIRONMENT_SET_GEOMETRY               37
+#define PNDX_RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION   52
+#define PNDX_RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER    56
+
+#define PNDX_RETRO_HW_FRAME_BUFFER_VALID ((void*)(intptr_t)-1)
 
 enum pndx_retro_pixel_format {
     PNDX_RETRO_PIXEL_FORMAT_0RGB1555 = 0,
     PNDX_RETRO_PIXEL_FORMAT_XRGB8888 = 1,
     PNDX_RETRO_PIXEL_FORMAT_RGB565   = 2
+};
+
+enum pndx_retro_hw_context_type {
+    PNDX_RETRO_HW_CONTEXT_NONE             = 0,
+    PNDX_RETRO_HW_CONTEXT_OPENGL           = 1,
+    PNDX_RETRO_HW_CONTEXT_OPENGLES2        = 2,
+    PNDX_RETRO_HW_CONTEXT_OPENGL_CORE      = 3,
+    PNDX_RETRO_HW_CONTEXT_OPENGLES3        = 4
+};
+
+enum pndx_retro_log_level {
+    PNDX_RETRO_LOG_DEBUG = 0,
+    PNDX_RETRO_LOG_INFO  = 1,
+    PNDX_RETRO_LOG_WARN  = 2,
+    PNDX_RETRO_LOG_ERROR = 3
 };
 
 struct pndx_retro_system_info {
@@ -65,6 +111,37 @@ struct pndx_retro_game_info {
     const void* data;
     size_t size;
     const char* meta;
+};
+
+struct pndx_retro_variable {
+    const char* key;
+    const char* value;
+};
+
+typedef void (*pndx_retro_log_printf_t)(enum pndx_retro_log_level level, const char* fmt, ...);
+
+struct pndx_retro_log_callback {
+    pndx_retro_log_printf_t log;
+};
+
+typedef void (*pndx_retro_hw_context_reset_t)(void);
+typedef uintptr_t (*pndx_retro_hw_get_current_framebuffer_t)(void);
+typedef void (*pndx_retro_proc_address_t)(void);
+typedef pndx_retro_proc_address_t (*pndx_retro_hw_get_proc_address_t)(const char* sym);
+
+struct pndx_retro_hw_render_callback {
+    enum pndx_retro_hw_context_type context_type;
+    pndx_retro_hw_context_reset_t context_reset;
+    pndx_retro_hw_get_current_framebuffer_t get_current_framebuffer;
+    pndx_retro_hw_get_proc_address_t get_proc_address;
+    bool depth;
+    bool stencil;
+    bool bottom_left_origin;
+    unsigned version_major;
+    unsigned version_minor;
+    bool cache_context;
+    pndx_retro_hw_context_reset_t context_destroy;
+    bool debug_context;
 };
 
 typedef bool (*pndx_retro_environment_t)(unsigned cmd, void* data);

@@ -18,6 +18,7 @@ static pndx_retro_input_state_t g_input_state_cb = NULL;
 
 static uint32_t g_framebuffer[64 * 64];
 static uint32_t g_frame_counter = 0;
+static uint8_t g_save_ram[16];
 
 PNDX_EXPORT unsigned retro_api_version(void) {
     return PNDX_RETRO_API_VERSION;
@@ -33,7 +34,7 @@ PNDX_EXPORT void retro_set_input_state(pndx_retro_input_state_t cb) { g_input_st
 PNDX_EXPORT void retro_get_system_info(struct pndx_retro_system_info* info) {
     memset(info, 0, sizeof(*info));
     info->library_name = "PNDX Test Core";
-    info->library_version = "0.1.0";
+    info->library_version = "0.2.0";
     info->valid_extensions = "nes|sfc";
     info->need_fullpath = false;
     info->block_extract = false;
@@ -52,6 +53,7 @@ PNDX_EXPORT void retro_get_system_av_info(struct pndx_retro_system_av_info* info
 
 PNDX_EXPORT void retro_init(void) {
     g_frame_counter = 0;
+    memset(g_save_ram, 0, sizeof(g_save_ram));
 }
 
 PNDX_EXPORT void retro_deinit(void) {}
@@ -80,6 +82,7 @@ PNDX_EXPORT void retro_run(void) {
     }
     int16_t pressed = g_input_state_cb ? g_input_state_cb(0, PNDX_RETRO_DEVICE_JOYPAD, 0, 0) : 0;
     ++g_frame_counter;
+    g_save_ram[0] = (uint8_t)(g_frame_counter & 0xFFu);
 
     uint32_t color = pressed ? 0x0000D1FFu : 0x00FF9F1Cu;
     for (size_t i = 0; i < 64 * 64; ++i) {
@@ -108,4 +111,23 @@ PNDX_EXPORT bool retro_unserialize(const void* data, size_t size) {
     if (!data || size < sizeof(uint32_t)) return false;
     memcpy(&g_frame_counter, data, sizeof(uint32_t));
     return true;
+}
+
+PNDX_EXPORT void* retro_get_memory_data(unsigned id) {
+    if (id == PNDX_RETRO_MEMORY_SAVE_RAM) {
+        return g_save_ram;
+    }
+    return NULL;
+}
+
+PNDX_EXPORT size_t retro_get_memory_size(unsigned id) {
+    if (id == PNDX_RETRO_MEMORY_SAVE_RAM) {
+        return sizeof(g_save_ram);
+    }
+    return 0;
+}
+
+PNDX_EXPORT void retro_set_controller_port_device(unsigned port, unsigned device) {
+    (void)port;
+    (void)device;
 }

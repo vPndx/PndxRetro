@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 
 project(PndxRetro
-  VERSION 0.1.0
+  VERSION 0.2.0
   DESCRIPTION "PNDX RETRO — Plateforme d'emulation modulaire et multiplateforme"
   LANGUAGES C CXX
 )
@@ -33,7 +33,7 @@ endif()
 include(cmake/FetchDependencies.cmake)
 
 # -----------------------------------------------------------------------------
-# Core library (business logic, emulation host, optimizer, library, bios, input)
+# Core library (business logic, emulation host, runner, installer, optimizer)
 # -----------------------------------------------------------------------------
 add_library(pndx_core STATIC
   src/app/Paths.cpp
@@ -44,6 +44,8 @@ add_library(pndx_core STATIC
   src/bios/BiosManager.cpp
   src/emulation/LibretroHost.cpp
   src/emulation/CoreManager.cpp
+  src/emulation/CoreInstaller.cpp
+  src/emulation/EmulatorRunner.cpp
   src/library/GameLibrary.cpp
   src/optimizer/HardwareProbe.cpp
   src/optimizer/SmartOptimizer.cpp
@@ -71,7 +73,7 @@ elseif(MSVC)
 endif()
 
 # -----------------------------------------------------------------------------
-# Desktop Application (SDL2 + Dear ImGui)
+# Desktop Application (SDL2 + Dear ImGui PS4 UI)
 # -----------------------------------------------------------------------------
 add_executable(pndx-retro
   src/main.cpp
@@ -129,9 +131,15 @@ if(PNDX_BUILD_TESTS)
   pndx_add_test(test_optimizer tests/test_optimizer.cpp)
   pndx_add_test(test_library_and_bios tests/test_library_and_bios.cpp)
   pndx_add_test(test_libretro_host tests/test_libretro_host.cpp)
+  pndx_add_test(test_core_installer tests/test_core_installer.cpp)
 
   target_compile_definitions(test_libretro_host PRIVATE
     PNDX_TEST_CORE_PATH="$<TARGET_FILE:pndx_test_core>"
   )
   add_dependencies(test_libretro_host pndx_test_core)
+
+  target_compile_definitions(test_core_installer PRIVATE
+    PNDX_TEST_CORE_PATH="$<TARGET_FILE:pndx_test_core>"
+  )
+  add_dependencies(test_core_installer pndx_test_core)
 endif()

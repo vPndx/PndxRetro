@@ -6,10 +6,11 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <vector>
 
 namespace fs = std::filesystem;
 
-PNDX_TEST(libretro_host_inspect_run_and_savestate) {
+PNDX_TEST(libretro_host_inspect_run_savestate_and_sram) {
     const std::string corePath = PNDX_TEST_CORE_PATH;
     PNDX_EXPECT_TRUE(fs::exists(corePath));
 
@@ -41,10 +42,21 @@ PNDX_TEST(libretro_host_inspect_run_and_savestate) {
     });
 
     host.runFrame();
+    PNDX_EXPECT_TRUE(host.consumeNewFrame());
     PNDX_EXPECT_EQ(host.lastFrame().width, 64u);
     PNDX_EXPECT_EQ(host.lastFrame().height, 64u);
     PNDX_EXPECT_EQ(host.lastFrame().pixels.size(), static_cast<size_t>(64 * 64 * 4));
     PNDX_EXPECT_EQ(host.lastAudioSamples().size(), static_cast<size_t>(4));
+
+    // Verify SRAM roundtrip
+    auto sram = host.getSaveRam();
+    PNDX_EXPECT_EQ(sram.size(), static_cast<size_t>(16));
+    PNDX_EXPECT_EQ(sram[0], static_cast<uint8_t>(1));
+
+    std::vector<uint8_t> customSram(16, 0x42);
+    PNDX_EXPECT_TRUE(host.setSaveRam(customSram));
+    auto updatedSram = host.getSaveRam();
+    PNDX_EXPECT_EQ(updatedSram[5], static_cast<uint8_t>(0x42));
 
     uint32_t firstPixel = 0;
     std::memcpy(&firstPixel, host.lastFrame().pixels.data(), sizeof(uint32_t));

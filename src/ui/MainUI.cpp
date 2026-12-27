@@ -4,8 +4,10 @@
 #include "ui/Theme.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <imgui.h>
 
 namespace pndx::ui {
@@ -27,6 +29,29 @@ ImVec4 colorForCompat(optimizer::SystemCompatibility c) {
     return PndxPalette::TextMuted;
 }
 
+std::string currentClockStr() {
+    const std::time_t now = std::time(nullptr);
+    std::tm tmBuf{};
+#if defined(_WIN32)
+    localtime_s(&tmBuf, &now);
+#else
+    localtime_r(&now, &tmBuf);
+#endif
+    char buf[16]{};
+    std::snprintf(buf, sizeof(buf), "%02d:%02d", tmBuf.tm_hour, tmBuf.tm_min);
+    return std::string(buf);
+}
+
+bool systemNeedsRequiredBiosMissing(const std::string& systemId, const bios::BiosManager* biosMgr) {
+    if (!biosMgr) return false;
+    for (const auto& entry : biosMgr->entries()) {
+        if (entry.systemId == systemId && entry.status == bios::BiosStatus::MissingRequired) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 void MainUI::initialize(AppContext& ctx) {
@@ -34,6 +59,12 @@ void MainUI::initialize(AppContext& ctx) {
     copyToBuffer(biosDirBuf_.data(), biosDirBuf_.size(), ctx.config.biosDirectory);
     copyToBuffer(savesDirBuf_.data(), savesDirBuf_.size(), ctx.config.savesDirectory);
     copyToBuffer(backupDirBuf_.data(), backupDirBuf_.size(), ctx.paths.dataDir + "/saves_backup");
+
+    if (ctx.library && ctx.library->games().empty()) {
+        ribbonFilter_ = HomeRibbonFilter::Consoles;
+    } else {
+        ribbonFilter_ = HomeRibbonFilter::AllGames;
+    }
 }
 
 void MainUI::pushFpsSample(float fps) {
@@ -41,8 +72,157 @@ void MainUI::pushFpsSample(float fps) {
     fpsHistoryOffset_ = (fpsHistoryOffset_ + 1) % fpsHistory_.size();
 }
 
+std::string MainUI::pickFolderNative() {
+#if defined(__APPLE__)
+    const char* cmd = "osascript -e 'POSIX path of (choose folder with prompt \"Choisissez un dossier de ROMs\")' 2>/dev/null";
+    FILE* pipe = popen(cmd, "r");
+#elif defined(__linux__)
+    const char* cmd = "zenity --file-selection --directory --title=\"Choisissez un dossier de ROMs\" 2>/dev/null || kdialog --getexistingdirectory ~ 2>/dev/null";
+    FILE* pipe = popen(cmd, "r");
+#else
+    FILE* pipe = nullptr;
+#endif
+    if (!pipe) return {};
+    char buf[1024]{};
+    std::string out;
+    while (std::fgets(buf, sizeof(buf), pipe) != nullptr) {
+        out += buf;
+    }
+    pclose(pipe);
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) {
+        out.pop_back();
+    }
+    return out;
+}
+
+void MainUI::addRomFolderPath(const std::string& dir, AppContext& ctx) {
+    if (dir.empty() || !ctx.library) return;
+    if (std::find(ctx.config.romDirectories.begin(), ctx.config.romDirectories.end(), dir) ==
+        ctx.config.romDirectories.end()) {
+        ctx.config.romDirectories.push_back(dir);
+        core::ConfigManager::save(ctx.paths.configFile, ctx.config);
+    }
+    const size_t count = ctx.library->scanDirectories(ctx.config.romDirectories);
+    ctx.library->save();
+    if (count > 0) {
+        ribbonFilter_ = HomeRibbonFilter::AllGames;
+        selectedTileIdx_ = 0;
+    }
+    statusBanner_ = "Dossier ajoute et scanne : " + std::to_string(count) + " jeu(x) detecte(s).";
+}
+
+void MainUI::addRomFolderWithPicker(AppContext& ctx) {
+    const std::string picked = pickFolderNative();
+    if (!picked.empty()) {
+        addRomFolderPath(picked, ctx);
+    } else {
+        statusBanner_ = "Selection annulee. Vous pouvez aussi saisir le chemin manuellement.";
+    }
+}
+
+void MainUI::launchGame(const library::GameEntry& game, AppContext& ctx) {
+    if (!ctx.runner || !ctx.coreManager) return;
+
+    const auto coreOpt = ctx.coreManager->findCoreForSystem(game.systemId);
+    if (!coreOpt) {
+        statusBanner_ = "Core manquant pour '" + game.systemId + "'. Allez dans Emulateurs -> Installer les cores.";
+        return;
+    }
+
+    if (ctx.runner->start(game, *coreOpt, ctx.config, ctx.inputManager, ctx.renderer)) {
+        if (ctx.library) {
+            ctx.library->markPlayed(game.id);
+            ctx.library->save();
+        }
+        statusBanner_.clear();
+    } else {
+        statusBanner_ = "Echec lancement: " + ctx.runner->lastError();
+    }
+}
+
+void MainUI::handleNavigationKey(SDL_Keycode key, AppContext& ctx) {
+    if (ctx.runner && ctx.runner->isRunning()) {
+        if (key == SDLK_ESCAPE) {
+            const bool nextPaused = !ctx.runner->isPaused();
+            ctx.runner->setPaused(nextPaused);
+            if (nextPaused && ctx.mainWindow) {
+                SDL_RaiseWindow(ctx.mainWindow);
+            } else if (!nextPaused && ctx.runner->hwWindow()) {
+                SDL_RaiseWindow(ctx.runner->hwWindow());
+            }
+        }
+        return;
+    }
+
+    if (ImGui::IsAnyItemActive()) return;
+
+    if (activeSection_ == NavSection::Home) {
+        if (key == SDLK_LEFT) {
+            selectedTileIdx_ = std::max(0, selectedTileIdx_ - 1);
+        } else if (key == SDLK_RIGHT) {
+            ++selectedTileIdx_;
+        } else if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
+            if (ribbonFilter_ != HomeRibbonFilter::Consoles && ctx.library) {
+                std::vector<library::GameEntry> list;
+                if (ribbonFilter_ == HomeRibbonFilter::AllGames) list = ctx.library->games();
+                else if (ribbonFilter_ == HomeRibbonFilter::Favorites) list = ctx.library->favoriteGames();
+                else list = ctx.library->recentGames(20);
+                if (!list.empty() && selectedTileIdx_ >= 0 && selectedTileIdx_ < static_cast<int>(list.size())) {
+                    launchGame(list[static_cast<size_t>(selectedTileIdx_)], ctx);
+                }
+            }
+        }
+    }
+}
+
+void MainUI::pollControllerNavigation(AppContext& ctx) {
+    if (!ctx.inputManager || ctx.inputManager->controllers().empty()) return;
+    if (ctx.runner && ctx.runner->isRunning() && !ctx.runner->isPaused()) return;
+
+    const auto& pad = ctx.inputManager->controllers().front();
+    const bool leftNow = pad.buttons[SDL_CONTROLLER_BUTTON_DPAD_LEFT] || (pad.leftX < -0.55f);
+    const bool rightNow = pad.buttons[SDL_CONTROLLER_BUTTON_DPAD_RIGHT] || (pad.leftX > 0.55f);
+    const bool aNow = pad.buttons[SDL_CONTROLLER_BUTTON_A];
+    const bool yNow = pad.buttons[SDL_CONTROLLER_BUTTON_Y];
+
+    if (activeSection_ == NavSection::Home && (!ctx.runner || !ctx.runner->isRunning())) {
+        if (leftNow && !prevPadLeft_) selectedTileIdx_ = std::max(0, selectedTileIdx_ - 1);
+        if (rightNow && !prevPadRight_) ++selectedTileIdx_;
+        if (aNow && !prevPadA_ && ribbonFilter_ != HomeRibbonFilter::Consoles && ctx.library) {
+            std::vector<library::GameEntry> list;
+            if (ribbonFilter_ == HomeRibbonFilter::AllGames) list = ctx.library->games();
+            else if (ribbonFilter_ == HomeRibbonFilter::Favorites) list = ctx.library->favoriteGames();
+            else list = ctx.library->recentGames(20);
+            if (!list.empty() && selectedTileIdx_ >= 0 && selectedTileIdx_ < static_cast<int>(list.size())) {
+                launchGame(list[static_cast<size_t>(selectedTileIdx_)], ctx);
+            }
+        }
+        if (yNow && !prevPadY_) {
+            activeSection_ = NavSection::Systems;
+        }
+    }
+
+    prevPadLeft_ = leftNow;
+    prevPadRight_ = rightNow;
+    prevPadA_ = aNow;
+    prevPadY_ = yNow;
+}
+
 void MainUI::render(AppContext& ctx) {
     pushFpsSample(ctx.currentFps);
+    pollControllerNavigation(ctx);
+
+    // Refresh CoreManager automatically when background installer finishes
+    if (ctx.coreInstaller && ctx.coreInstaller->consumeFinishedFlag()) {
+        if (ctx.coreManager) ctx.coreManager->scan();
+        statusBanner_ = ctx.coreInstaller->statusMessage();
+    }
+
+    // In-game rendering path (video drawn behind ImGui by Application)
+    if (ctx.runner && ctx.runner->isRunning()) {
+        renderInGameOverlay(ctx);
+        return;
+    }
 
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(vp->WorkPos);
@@ -55,31 +235,35 @@ void MainUI::render(AppContext& ctx) {
         ImGuiWindowFlags_NoSavedSettings |
         ImGuiWindowFlags_NoBringToFrontOnFocus;
 
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
-    ImGui::Begin("PndxRetroRoot", nullptr, rootFlags);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f, 16.0f));
+    ImGui::Begin("PndxPs4Root", nullptr, rootFlags);
     ImGui::PopStyleVar();
 
-    renderSidebar();
-    ImGui::SameLine(0.0f, 0.0f);
-
-    ImGui::BeginChild("MainContentArea", ImVec2(0.0f, 0.0f), false);
     renderTopBar(ctx);
-    ImGui::Separator();
     ImGui::Spacing();
 
-    if (!statusBanner_.empty()) {
-        ImGui::PushStyleColor(ImGuiCol_Text, PndxPalette::AccentCyan);
+    if (ctx.coreInstaller && ctx.coreInstaller->isRunning()) {
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.04f, 0.20f, 0.44f, 0.92f));
+        ImGui::BeginChild("InstallerProgress", ImVec2(0.0f, 52.0f), true);
+        ImGui::Text("Installation des emulateurs : %s", ctx.coreInstaller->statusMessage().c_str());
+        ImGui::ProgressBar(ctx.coreInstaller->progress(), ImVec2(-1.0f, 10.0f));
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+        ImGui::Spacing();
+    } else if (!statusBanner_.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, PndxPalette::AccentGlow);
         ImGui::TextWrapped("%s", statusBanner_.c_str());
         ImGui::PopStyleColor();
         ImGui::SameLine();
-        if (ImGui::SmallButton("Fermer")) {
+        if (ImGui::SmallButton("OK")) {
             statusBanner_.clear();
         }
         ImGui::Spacing();
     }
 
+    ImGui::BeginChild("Ps4Content", ImVec2(0.0f, 0.0f), false);
     switch (activeSection_) {
-        case NavSection::Home:              renderHome(ctx); break;
+        case NavSection::Home:              renderPs4Home(ctx); break;
         case NavSection::GameLibrary:       renderGameLibrary(ctx); break;
         case NavSection::Systems:           renderSystems(ctx); break;
         case NavSection::Controllers:       renderControllers(ctx); break;
@@ -87,193 +271,437 @@ void MainUI::render(AppContext& ctx) {
         case NavSection::PerformanceCenter: renderPerformanceCenter(ctx); break;
         case NavSection::Settings:          renderSettings(ctx); break;
     }
-
     ImGui::EndChild();
+
     ImGui::End();
 }
 
-void MainUI::renderSidebar() {
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, PndxPalette::BgPanel);
-    ImGui::BeginChild("Sidebar", ImVec2(230.0f, 0.0f), true);
+void MainUI::renderTopBar(AppContext& ctx) {
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.02f, 0.07f, 0.16f, 0.72f));
+    ImGui::BeginChild("Ps4TopBar", ImVec2(0.0f, 52.0f), false);
 
-    ImGui::Spacing();
-    ImGui::PushStyleColor(ImGuiCol_Text, PndxPalette::AccentCyan);
-    ImGui::Text("PNDX RETRO");
-    ImGui::PopStyleColor();
-    ImGui::PushStyleColor(ImGuiCol_Text, PndxPalette::TextMuted);
-    ImGui::Text("v%s  |  Multi-Emulation", PNDX_RETRO_VERSION);
-    ImGui::PopStyleColor();
-    ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Spacing();
+    if (Theme::titleFont()) ImGui::PushFont(Theme::titleFont());
+    ImGui::TextColored(PndxPalette::AccentGlow, "PNDX");
+    ImGui::SameLine(0.0f, 4.0f);
+    ImGui::Text("RETRO");
+    if (Theme::titleFont()) ImGui::PopFont();
 
-    struct NavItem {
-        NavSection section;
+    ImGui::SameLine(180.0f);
+    const struct {
+        NavSection sec;
         const char* label;
-    };
-    const NavItem items[] = {
-        {NavSection::Home,              "HOME"},
-        {NavSection::GameLibrary,       "GAME LIBRARY"},
-        {NavSection::Systems,           "SYSTEMS"},
-        {NavSection::Controllers,       "CONTROLLERS"},
-        {NavSection::BiosManager,       "BIOS MANAGER"},
-        {NavSection::PerformanceCenter, "PERFORMANCE CENTER"},
-        {NavSection::Settings,          "SETTINGS"}
+    } navs[] = {
+        {NavSection::Home,              "Accueil"},
+        {NavSection::GameLibrary,       "Bibliotheque"},
+        {NavSection::Systems,           "Emulateurs"},
+        {NavSection::Controllers,       "Manettes"},
+        {NavSection::BiosManager,       "BIOS"},
+        {NavSection::PerformanceCenter, "Performance"},
+        {NavSection::Settings,          "Parametres"}
     };
 
-    for (const auto& item : items) {
-        const bool selected = (activeSection_ == item.section);
-        if (selected) {
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.00f, 0.52f, 0.68f, 0.70f));
+    for (size_t i = 0; i < sizeof(navs) / sizeof(navs[0]); ++i) {
+        if (i > 0) ImGui::SameLine(0.0f, 6.0f);
+        const bool active = (activeSection_ == navs[i].sec);
+        if (active) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.06f, 0.48f, 0.90f, 0.95f));
+        } else {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.06f, 0.15f, 0.30f, 0.55f));
         }
-        if (ImGui::Button(item.label, ImVec2(-1.0f, 38.0f))) {
-            activeSection_ = item.section;
+        if (ImGui::Button(navs[i].label, ImVec2(0.0f, 34.0f))) {
+            activeSection_ = navs[i].sec;
         }
-        if (selected) {
-            ImGui::PopStyleColor();
-        }
+        ImGui::PopStyleColor();
     }
 
-    ImGui::SetCursorPosY(ImGui::GetWindowHeight() - 56.0f);
-    ImGui::Separator();
-    ImGui::PushStyleColor(ImGuiCol_Text, PndxPalette::TextMuted);
-    ImGui::TextWrapped("Libretro ABI v1 | SDL2");
-    ImGui::PopStyleColor();
-
-    ImGui::EndChild();
-    ImGui::PopStyleColor();
-}
-
-void MainUI::renderTopBar(const AppContext& ctx) {
-    ImGui::BeginChild("TopBar", ImVec2(0.0f, 44.0f), false);
-    const char* titles[] = {
-        "Accueil", "Bibliotheque de jeux", "Systemes & Emulateurs",
-        "Controleurs (PNDX INPUT)", "Gestionnaire BIOS",
-        "Centre de performances (PNDX SMART OPTIMIZER)", "Parametres"
-    };
-    ImGui::Text("%s", titles[static_cast<int>(activeSection_)]);
-
-    const std::string profileStr = core::ConfigManager::profileToString(ctx.config.optimizerProfile);
     const size_t padCount = ctx.inputManager ? ctx.inputManager->connectedCount() : 0;
-
-    ImGui::SameLine(ImGui::GetWindowWidth() - 420.0f);
-    ImGui::PushStyleColor(ImGuiCol_Text, PndxPalette::AccentAmber);
-    ImGui::Text("Profil: %s", profileStr.c_str());
-    ImGui::PopStyleColor();
-    ImGui::SameLine();
-    ImGui::Text("| Manettes: %zu | %.0f FPS", padCount, ctx.currentFps);
-    ImGui::EndChild();
-}
-
-void MainUI::renderHome(AppContext& ctx) {
-    ImGui::Text("Bienvenue sur PNDX RETRO");
-    ImGui::PushStyleColor(ImGuiCol_Text, PndxPalette::TextMuted);
-    ImGui::TextWrapped(
-        "Plateforme unifiee pour organiser vos ROMs, verifier vos BIOS, calibrer vos manettes et "
-        "adapter automatiquement les parametres d'emulation a votre materiel (%s, %s).",
-        ctx.hardware.cpuBrand.c_str(),
-        ctx.hardware.architecture.c_str()
-    );
-    ImGui::PopStyleColor();
-    ImGui::Spacing();
-
-    const size_t gameCount = ctx.library ? ctx.library->games().size() : 0;
     const size_t coreCount = ctx.coreManager ? ctx.coreManager->installedCores().size() : 0;
-    const size_t padCount = ctx.inputManager ? ctx.inputManager->connectedCount() : 0;
-    const int missingBios = ctx.biosManager ? ctx.biosManager->countMissingRequired() : 0;
+    const std::string clockStr = currentClockStr();
+    const float rightAnchor = std::max(720.0f, ImGui::GetWindowWidth() - 320.0f);
+    ImGui::SameLine(rightAnchor);
+    ImGui::TextColored(PndxPalette::TextMuted, "Cores:%zu | Pads:%zu | %s | %.0f FPS",
+                       coreCount, padCount, clockStr.c_str(), ctx.currentFps);
 
-    if (ImGui::BeginTable("HomeStats", 4, ImGuiTableFlags_BordersInnerV)) {
-        ImGui::TableNextRow();
-        ImGui::TableSetColumnIndex(0);
-        ImGui::Text("Jeux indexes");
-        ImGui::PushStyleColor(ImGuiCol_Text, PndxPalette::AccentCyan);
-        ImGui::Text("%zu", gameCount);
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
+}
+
+void MainUI::renderPs4Home(AppContext& ctx) {
+    // Sub-ribbon filter bar
+    const struct {
+        HomeRibbonFilter f;
+        const char* label;
+    } filters[] = {
+        {HomeRibbonFilter::AllGames,  "Mes Jeux"},
+        {HomeRibbonFilter::Favorites, "Favoris"},
+        {HomeRibbonFilter::Recents,   "Recents"},
+        {HomeRibbonFilter::Consoles,  "Consoles (19)"}
+    };
+    for (size_t i = 0; i < 4; ++i) {
+        if (i > 0) ImGui::SameLine(0.0f, 8.0f);
+        const bool sel = (ribbonFilter_ == filters[i].f);
+        if (sel) ImGui::PushStyleColor(ImGuiCol_Button, PndxPalette::AccentCyan);
+        if (ImGui::Button(filters[i].label, ImVec2(128.0f, 30.0f))) {
+            ribbonFilter_ = filters[i].f;
+            selectedTileIdx_ = 0;
+        }
+        if (sel) ImGui::PopStyleColor();
+    }
+
+    ImGui::SameLine();
+    if (ImGui::Button("+ Dossier ROMs (Finder/Parcourir)")) {
+        addRomFolderWithPicker(ctx);
+    }
+    if (ctx.coreManager && ctx.coreManager->installedCores().size() < 16) {
+        ImGui::SameLine();
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.12f, 0.56f, 0.34f, 0.90f));
+        if (ImGui::Button("Installer tous les emulateurs")) {
+            if (ctx.coreInstaller) {
+                ctx.coreInstaller->startInstallMissing(ctx.config.coresDirectory, ctx.coreManager->installedCores());
+            }
+        }
         ImGui::PopStyleColor();
-
-        ImGui::TableSetColumnIndex(1);
-        ImGui::Text("Cores Libretro detectes");
-        ImGui::PushStyleColor(ImGuiCol_Text, coreCount > 0 ? PndxPalette::StatusGreen : PndxPalette::StatusYellow);
-        ImGui::Text("%zu", coreCount);
-        ImGui::PopStyleColor();
-
-        ImGui::TableSetColumnIndex(2);
-        ImGui::Text("Manettes actives");
-        ImGui::Text("%zu", padCount);
-
-        ImGui::TableSetColumnIndex(3);
-        ImGui::Text("BIOS requis manquants");
-        ImGui::PushStyleColor(ImGuiCol_Text, missingBios == 0 ? PndxPalette::StatusGreen : PndxPalette::StatusYellow);
-        ImGui::Text("%d", missingBios);
-        ImGui::PopStyleColor();
-        ImGui::EndTable();
     }
 
     ImGui::Spacing();
+
+    // Build tile list for current filter
+    std::vector<library::GameEntry> gameTiles;
+    const auto& systemTiles = core::SystemCatalog::all();
+    bool showingGames = (ribbonFilter_ != HomeRibbonFilter::Consoles);
+
+    if (showingGames && ctx.library) {
+        if (ribbonFilter_ == HomeRibbonFilter::AllGames) gameTiles = ctx.library->games();
+        else if (ribbonFilter_ == HomeRibbonFilter::Favorites) gameTiles = ctx.library->favoriteGames();
+        else gameTiles = ctx.library->recentGames(20);
+    }
+
+    const int tileCount = showingGames
+        ? static_cast<int>(gameTiles.size())
+        : static_cast<int>(systemTiles.size());
+
+    if (showingGames && tileCount == 0) {
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, PndxPalette::BgPanel);
+        ImGui::BeginChild("Ps4EmptyHome", ImVec2(0.0f, 290.0f), true);
+        ImGui::Spacing();
+        if (Theme::titleFont()) ImGui::PushFont(Theme::titleFont());
+        ImGui::TextColored(PndxPalette::AccentGlow, "Ajoutez simplement votre dossier de ROMs pour jouer");
+        if (Theme::titleFont()) ImGui::PopFont();
+        ImGui::Spacing();
+        ImGui::TextWrapped(
+            "Votre bibliotheque est actuellement vide. Tous vos emulateurs (%zu core(s) detectes) sont prets a lancer vos jeux "
+            "des que vous indiquez un dossier de ROMs.",
+            ctx.coreManager ? ctx.coreManager->installedCores().size() : size_t{0}
+        );
+        ImGui::Spacing();
+        if (ImGui::Button("Parcourir un dossier de ROMs...", ImVec2(260.0f, 42.0f))) {
+            addRomFolderWithPicker(ctx);
+        }
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(340.0f);
+        ImGui::InputTextWithHint("##HomeRomPath", "Ou collez un chemin (ex: /Users/.../ROMs)",
+                                 newRomDirBuf_.data(), newRomDirBuf_.size());
+        ImGui::SameLine();
+        if (ImGui::Button("Scanner ce chemin", ImVec2(160.0f, 42.0f))) {
+            addRomFolderPath(newRomDirBuf_.data(), ctx);
+            newRomDirBuf_[0] = '\0';
+        }
+        ImGui::Spacing();
+        if (ImGui::Button("Voir les 19 consoles disponibles")) {
+            ribbonFilter_ = HomeRibbonFilter::Consoles;
+            selectedTileIdx_ = 0;
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+        return;
+    }
+
+    selectedTileIdx_ = std::clamp(selectedTileIdx_, 0, std::max(0, tileCount - 1));
+
+    // Horizontal PS4 Tile Carousel
+    const float ribbonHeight = 278.0f;
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+    ImGui::BeginChild("Ps4Carousel", ImVec2(0.0f, ribbonHeight), false,
+                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    const float availW = ImGui::GetContentRegionAvail().x;
+    const float stride = 216.0f;
+    const float targetScroll = std::max(0.0f, static_cast<float>(selectedTileIdx_) * stride - availW * 0.34f);
+    animatedScrollX_ += (targetScroll - animatedScrollX_) * 0.22f;
+
+    // Horizontal mouse wheel scrolling
+    if (ImGui::IsWindowHovered()) {
+        const float wheel = ImGui::GetIO().MouseWheel;
+        if (wheel > 0.1f) selectedTileIdx_ = std::max(0, selectedTileIdx_ - 1);
+        else if (wheel < -0.1f) selectedTileIdx_ = std::min(tileCount - 1, selectedTileIdx_ + 1);
+    }
+
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+
+    for (int i = 0; i < tileCount; ++i) {
+        const bool isSel = (i == selectedTileIdx_);
+        const float tileW = isSel ? 222.0f : 186.0f;
+        const float tileH = isSel ? 222.0f : 186.0f;
+        const float x = origin.x + 18.0f + static_cast<float>(i) * stride - animatedScrollX_ - (isSel ? 12.0f : 0.0f);
+        const float y = origin.y + (isSel ? 10.0f : 32.0f);
+
+        if (x + tileW < origin.x - 40.0f || x > origin.x + availW + 40.0f) {
+            continue;
+        }
+
+        const std::string& sysId = showingGames
+            ? gameTiles[static_cast<size_t>(i)].systemId
+            : systemTiles[static_cast<size_t>(i)].id;
+        const auto sysOpt = core::SystemCatalog::findById(sysId);
+        const std::string monogram = sysOpt ? sysOpt->shortName : sysId;
+        const std::string title = showingGames
+            ? gameTiles[static_cast<size_t>(i)].title
+            : systemTiles[static_cast<size_t>(i)].name;
+
+        const bool hasCore = ctx.coreManager && ctx.coreManager->hasAnyCoreForSystem(sysId);
+        const bool missingBios = systemNeedsRequiredBiosMissing(sysId, ctx.biosManager);
+
+        // Drop shadow
+        dl->AddRectFilled(
+            ImVec2(x + 6.0f, y + 10.0f),
+            ImVec2(x + tileW + 6.0f, y + tileH + 10.0f),
+            IM_COL32(0, 0, 0, 120), 14.0f
+        );
+
+        // Card fill
+        const ImU32 baseCol = Theme::systemTileColor(sysId);
+        dl->AddRectFilled(ImVec2(x, y), ImVec2(x + tileW, y + tileH), baseCol, 14.0f);
+        dl->AddRectFilledMultiColor(
+            ImVec2(x, y + tileH * 0.48f),
+            ImVec2(x + tileW, y + tileH),
+            IM_COL32(5, 12, 28, 0),
+            IM_COL32(5, 12, 28, 0),
+            IM_COL32(4, 10, 22, 225),
+            IM_COL32(4, 10, 22, 225)
+        );
+
+        // Console monogram
+        if (Theme::titleFont()) {
+            dl->AddText(Theme::titleFont(), isSel ? 30.0f : 24.0f,
+                        ImVec2(x + 16.0f, y + 20.0f),
+                        IM_COL32(255, 255, 255, 235), monogram.c_str());
+        } else {
+            dl->AddText(ImVec2(x + 16.0f, y + 22.0f), IM_COL32(255, 255, 255, 235), monogram.c_str());
+        }
+
+        // Status pill
+        const char* badgeText = !hasCore ? "CORE ABSENT" : (missingBios ? "BIOS REQUIS" : "PRET");
+        const ImU32 badgeCol = !hasCore
+            ? IM_COL32(220, 170, 40, 225)
+            : (missingBios ? IM_COL32(225, 85, 65, 225) : IM_COL32(34, 195, 115, 225));
+        dl->AddRectFilled(ImVec2(x + tileW - 96.0f, y + 14.0f),
+                          ImVec2(x + tileW - 12.0f, y + 36.0f), badgeCol, 6.0f);
+        dl->AddText(ImVec2(x + tileW - 88.0f, y + 17.0f), IM_COL32(10, 18, 28, 255), badgeText);
+
+        // Tile title at bottom
+        dl->AddText(ImGui::GetFont(), 15.0f, ImVec2(x + 14.0f, y + tileH - 42.0f),
+                    IM_COL32(248, 252, 255, 255), title.c_str(), nullptr, tileW - 24.0f);
+
+        // Selection glow border
+        if (isSel) {
+            dl->AddRect(ImVec2(x - 3.0f, y - 3.0f), ImVec2(x + tileW + 3.0f, y + tileH + 3.0f),
+                        IM_COL32(125, 225, 255, 140), 16.0f, 0, 5.0f);
+            dl->AddRect(ImVec2(x, y), ImVec2(x + tileW, y + tileH),
+                        IM_COL32(255, 255, 255, 245), 14.0f, 0, 2.5f);
+        }
+
+        // Clickable invisible button for mouse selection / launch
+        ImGui::SetCursorScreenPos(ImVec2(x, y));
+        ImGui::PushID(i);
+        if (ImGui::InvisibleButton("##Ps4Tile", ImVec2(tileW, tileH))) {
+            if (isSel && showingGames) {
+                launchGame(gameTiles[static_cast<size_t>(i)], ctx);
+            } else {
+                selectedTileIdx_ = i;
+            }
+        }
+        ImGui::PopID();
+    }
+
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
+
+    // PS4 Action Panel below active tile
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, PndxPalette::BgPanel);
+    ImGui::BeginChild("Ps4ActionDeck", ImVec2(0.0f, 0.0f), true);
+
+    if (showingGames) {
+        const auto& activeGame = gameTiles[static_cast<size_t>(selectedTileIdx_)];
+        const auto sysOpt = core::SystemCatalog::findById(activeGame.systemId);
+        const auto coreOpt = ctx.coreManager ? ctx.coreManager->findCoreForSystem(activeGame.systemId) : std::nullopt;
+        const bool missingBios = systemNeedsRequiredBiosMissing(activeGame.systemId, ctx.biosManager);
+
+        if (Theme::titleFont()) ImGui::PushFont(Theme::titleFont());
+        ImGui::Text("%s", activeGame.title.c_str());
+        if (Theme::titleFont()) ImGui::PopFont();
+
+        ImGui::TextColored(PndxPalette::TextMuted, "%s  |  Core: %s  |  Parties: %d",
+                           sysOpt ? sysOpt->name.c_str() : activeGame.systemId.c_str(),
+                           coreOpt ? coreOpt->libraryName.c_str() : "Non installe",
+                           activeGame.playCount);
+
+        if (missingBios) {
+            ImGui::TextColored(PndxPalette::StatusYellow,
+                "Attention: un BIOS requis manque dans %s (verifiez l'onglet BIOS).",
+                ctx.config.biosDirectory.c_str());
+        }
+
+        ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.00f, 0.48f, 0.94f, 1.00f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.10f, 0.62f, 1.00f, 1.00f));
+        if (ImGui::Button("DEMARRER", ImVec2(220.0f, 48.0f))) {
+            launchGame(activeGame, ctx);
+        }
+        ImGui::PopStyleColor(2);
+
+        ImGui::SameLine();
+        if (ImGui::Button(activeGame.favorite ? "Retirer des favoris" : "Ajouter aux favoris", ImVec2(190.0f, 48.0f))) {
+            ctx.library->toggleFavorite(activeGame.id);
+            ctx.library->save();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Precedent (<-)", ImVec2(130.0f, 48.0f))) {
+            selectedTileIdx_ = std::max(0, selectedTileIdx_ - 1);
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Suivant (->)", ImVec2(130.0f, 48.0f))) {
+            selectedTileIdx_ = std::min(tileCount - 1, selectedTileIdx_ + 1);
+        }
+    } else {
+        const auto& sys = systemTiles[static_cast<size_t>(selectedTileIdx_)];
+        const auto coreOpt = ctx.coreManager ? ctx.coreManager->findCoreForSystem(sys.id) : std::nullopt;
+        const auto compat = optimizer::SmartOptimizer::assessSystem(ctx.hardware, sys);
+
+        if (Theme::titleFont()) ImGui::PushFont(Theme::titleFont());
+        ImGui::Text("%s (%d)", sys.name.c_str(), sys.releaseYear);
+        if (Theme::titleFont()) ImGui::PopFont();
+
+        ImGui::TextColored(colorForCompat(compat), "Compatibilite sur ce PC : %s",
+                           optimizer::SmartOptimizer::compatibilityToString(compat).c_str());
+        ImGui::Text("Emulateur Libretro : %s",
+                    coreOpt ? (coreOpt->libraryName + " " + coreOpt->libraryVersion).c_str() : "Non installe");
+        ImGui::TextWrapped("%s", sys.notes.c_str());
+
+        ImGui::Spacing();
+        if (ImGui::Button("Ajouter un dossier de ROMs", ImVec2(240.0f, 44.0f))) {
+            addRomFolderWithPicker(ctx);
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Precedent (<-)", ImVec2(130.0f, 44.0f))) {
+            selectedTileIdx_ = std::max(0, selectedTileIdx_ - 1);
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Suivant (->)", ImVec2(130.0f, 44.0f))) {
+            selectedTileIdx_ = std::min(tileCount - 1, selectedTileIdx_ + 1);
+        }
+    }
+
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
+}
+
+void MainUI::renderInGameOverlay(AppContext& ctx) {
+    if (!ctx.runner) return;
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+
+    // Subtle top-right hint when playing
+    if (!ctx.runner->isPaused()) {
+        ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + vp->Size.x - 280.0f, vp->Pos.y + 12.0f));
+        ImGui::SetNextWindowBgAlpha(0.45f);
+        ImGui::Begin("InGameHint", nullptr,
+                     ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                     ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings);
+        ImGui::Text("ESC : Quick Menu PS4  |  %.0f FPS", ctx.currentFps);
+        ImGui::End();
+        return;
+    }
+
+    // PS4 Quick Menu sliding left drawer
+    ImGui::SetNextWindowPos(vp->Pos);
+    ImGui::SetNextWindowSize(ImVec2(370.0f, vp->Size.y));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.025f, 0.085f, 0.200f, 0.94f));
+    ImGui::Begin("PS4 Quick Menu", nullptr,
+                 ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoMove |
+                 ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings |
+                 ImGuiWindowFlags_NoTitleBar);
+
+    if (Theme::titleFont()) ImGui::PushFont(Theme::titleFont());
+    ImGui::TextColored(PndxPalette::AccentGlow, "MENU RAPIDE PS4");
+    if (Theme::titleFont()) ImGui::PopFont();
+    ImGui::TextWrapped("%s (%s)", ctx.runner->activeGame().title.c_str(),
+                       ctx.runner->activeCore().libraryName.c_str());
     ImGui::Separator();
     ImGui::Spacing();
 
-    ImGui::Text("Acces rapide");
-    if (ImGui::Button("Ouvrir la bibliotheque")) activeSection_ = NavSection::GameLibrary;
-    ImGui::SameLine();
-    if (ImGui::Button("Rescanner les cores & BIOS")) {
-        if (ctx.coreManager) ctx.coreManager->scan();
-        if (ctx.biosManager) ctx.biosManager->scan();
-        statusBanner_ = "Cores Libretro et BIOS reanalyses.";
+    if (!ctx.runner->lastToast().empty()) {
+        ImGui::TextColored(PndxPalette::StatusGreen, "%s", ctx.runner->lastToast().c_str());
+        ImGui::Spacing();
     }
-    ImGui::SameLine();
-    if (ImGui::Button("PNDX SMART OPTIMIZER")) activeSection_ = NavSection::PerformanceCenter;
-    ImGui::SameLine();
-    if (ImGui::Button("Configurer les manettes")) activeSection_ = NavSection::Controllers;
+
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.00f, 0.48f, 0.94f, 1.00f));
+    if (ImGui::Button("Reprendre la partie", ImVec2(-1.0f, 44.0f))) {
+        ctx.runner->setPaused(false);
+        if (ctx.runner->hwWindow()) SDL_RaiseWindow(ctx.runner->hwWindow());
+    }
+    ImGui::PopStyleColor();
+
+    ImGui::Spacing();
+    ImGui::Text("Sauvegarde rapide (Save States)");
+    for (int slot = 1; slot <= 3; ++slot) {
+        if (ImGui::Button(("Sauver Slot " + std::to_string(slot)).c_str(), ImVec2(160.0f, 34.0f))) {
+            ctx.runner->saveStateSlot(slot);
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(("Charger Slot " + std::to_string(slot)).c_str(), ImVec2(160.0f, 34.0f))) {
+            ctx.runner->loadStateSlot(slot);
+        }
+    }
+
+    ImGui::Spacing();
+    if (ImGui::SliderFloat("Volume", &ctx.config.audioVolume, 0.0f, 1.0f, "%.2f")) {
+        ctx.runner->updateVolume(ctx.config.audioVolume);
+    }
+
+    if (ImGui::Button("Redemarrer le jeu", ImVec2(-1.0f, 38.0f))) {
+        ctx.runner->resetGame();
+        ctx.runner->setPaused(false);
+    }
+
+    ImGui::Spacing();
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.70f, 0.18f, 0.22f, 0.95f));
+    if (ImGui::Button("Quitter vers l'accueil PS4", ImVec2(-1.0f, 42.0f))) {
+        ctx.runner->stop();
+    }
+    ImGui::PopStyleColor();
 
     ImGui::Spacing();
     ImGui::Separator();
-    ImGui::Spacing();
+    ImGui::TextDisabled("Controles Clavier: Fleches, Z(B), X(A), A(Y), S(X), Q(L), W(R), Entree(Start), Tab(Select)");
 
-    if (ctx.library) {
-        const auto recents = ctx.library->recentGames(5);
-        const auto favs = ctx.library->favoriteGames();
-
-        ImGui::Columns(2, "HomeLists", false);
-        ImGui::Text("Sessions recentes (%zu)", recents.size());
-        if (recents.empty()) {
-            ImGui::TextDisabled("Aucune session enregistree pour le moment.");
-        } else {
-            for (const auto& g : recents) {
-                ImGui::BulletText("%s [%s] (%d parties)", g.title.c_str(), g.systemId.c_str(), g.playCount);
-            }
-        }
-        ImGui::NextColumn();
-        ImGui::Text("Favoris (%zu)", favs.size());
-        if (favs.empty()) {
-            ImGui::TextDisabled("Aucun favori ajoute. Marquez vos jeux dans GAME LIBRARY.");
-        } else {
-            for (size_t i = 0; i < std::min<size_t>(5, favs.size()); ++i) {
-                ImGui::BulletText("%s [%s]", favs[i].title.c_str(), favs[i].systemId.c_str());
-            }
-        }
-        ImGui::Columns(1);
-    }
+    ImGui::End();
+    ImGui::PopStyleColor();
 }
 
 void MainUI::renderGameLibrary(AppContext& ctx) {
     if (!ctx.library) return;
 
     ImGui::Text("Repertoires de ROMs (%zu configures)", ctx.config.romDirectories.size());
-    ImGui::InputTextWithHint("##NewRomDir", "Chemin d'un dossier de ROMs (ex: ~/ROMs)", newRomDirBuf_.data(), newRomDirBuf_.size());
+    if (ImGui::Button("Parcourir un dossier (Finder / Explorateur)")) {
+        addRomFolderWithPicker(ctx);
+    }
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(340.0f);
+    ImGui::InputTextWithHint("##NewRomDir", "Chemin d'un dossier de ROMs", newRomDirBuf_.data(), newRomDirBuf_.size());
     ImGui::SameLine();
     if (ImGui::Button("Ajouter et Scanner")) {
-        const std::string dir(newRomDirBuf_.data());
-        if (!dir.empty()) {
-            if (std::find(ctx.config.romDirectories.begin(), ctx.config.romDirectories.end(), dir) ==
-                ctx.config.romDirectories.end()) {
-                ctx.config.romDirectories.push_back(dir);
-                core::ConfigManager::save(ctx.paths.configFile, ctx.config);
-            }
-            const size_t count = ctx.library->scanDirectories(ctx.config.romDirectories);
-            ctx.library->save();
-            statusBanner_ = "Scan termine: " + std::to_string(count) + " jeu(x) detecte(s).";
-            newRomDirBuf_[0] = '\0';
-        }
+        addRomFolderPath(newRomDirBuf_.data(), ctx);
+        newRomDirBuf_[0] = '\0';
     }
     ImGui::SameLine();
     if (ImGui::Button("Rescanner tout")) {
@@ -314,17 +742,17 @@ void MainUI::renderGameLibrary(AppContext& ctx) {
 
     if (filtered.empty()) {
         ImGui::Spacing();
-        ImGui::TextDisabled("Aucun jeu trouve. Ajoutez un dossier contenant vos ROMs legales puis cliquez sur Scanner.");
+        ImGui::TextDisabled("Aucun jeu trouve. Ajoutez un dossier contenant vos ROMs puis cliquez sur Scanner.");
         return;
     }
 
     if (ImGui::BeginTable("GamesTable", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders | ImGuiTableFlags_ScrollY,
                           ImVec2(0.0f, 360.0f))) {
         ImGui::TableSetupColumn("Titre", ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn("Systeme", ImGuiTableColumnFlags_WidthFixed, 100.0f);
-        ImGui::TableSetupColumn("Ext", ImGuiTableColumnFlags_WidthFixed, 70.0f);
-        ImGui::TableSetupColumn("Core", ImGuiTableColumnFlags_WidthFixed, 140.0f);
-        ImGui::TableSetupColumn("Actions", ImGuiTableColumnFlags_WidthFixed, 150.0f);
+        ImGui::TableSetupColumn("Systeme", ImGuiTableColumnFlags_WidthFixed, 95.0f);
+        ImGui::TableSetupColumn("Ext", ImGuiTableColumnFlags_WidthFixed, 65.0f);
+        ImGui::TableSetupColumn("Core", ImGuiTableColumnFlags_WidthFixed, 145.0f);
+        ImGui::TableSetupColumn("Actions", ImGuiTableColumnFlags_WidthFixed, 210.0f);
         ImGui::TableHeadersRow();
 
         for (size_t i = 0; i < filtered.size(); ++i) {
@@ -334,7 +762,7 @@ void MainUI::renderGameLibrary(AppContext& ctx) {
 
             ImGui::TableSetColumnIndex(0);
             const bool isSel = (selectedGameIdx_ == static_cast<int>(i));
-            if (ImGui::Selectable(g.title.c_str(), isSel, ImGuiSelectableFlags_SpanAllColumns)) {
+            if (ImGui::Selectable(g.title.c_str(), isSel)) {
                 selectedGameIdx_ = static_cast<int>(i);
             }
 
@@ -353,6 +781,10 @@ void MainUI::renderGameLibrary(AppContext& ctx) {
             }
 
             ImGui::TableSetColumnIndex(4);
+            if (ImGui::SmallButton("Jouer")) {
+                launchGame(g, ctx);
+            }
+            ImGui::SameLine();
             if (ImGui::SmallButton(g.favorite ? "Retirer Fav" : "Favori")) {
                 ctx.library->toggleFavorite(g.id);
                 ctx.library->save();
@@ -362,30 +794,20 @@ void MainUI::renderGameLibrary(AppContext& ctx) {
         }
         ImGui::EndTable();
     }
-
-    if (selectedGameIdx_ >= 0 && selectedGameIdx_ < static_cast<int>(filtered.size())) {
-        const auto& sel = filtered[static_cast<size_t>(selectedGameIdx_)];
-        ImGui::Spacing();
-        ImGui::Text("Selection: %s (%s)", sel.title.c_str(), sel.filePath.c_str());
-        const auto coreOpt = ctx.coreManager ? ctx.coreManager->findCoreForSystem(sel.systemId) : std::nullopt;
-        if (!coreOpt) {
-            ImGui::TextColored(PndxPalette::StatusYellow,
-                "Aucun core Libretro installe dans '%s' pour '%s'.",
-                ctx.config.coresDirectory.c_str(), sel.systemId.c_str());
-        } else {
-            ImGui::TextColored(PndxPalette::AccentCyan,
-                "Core pret (%s %s) — Le runner video/audio plein ecran in-app arrive en Phase 3.",
-                coreOpt->libraryName.c_str(), coreOpt->libraryVersion.c_str());
-        }
-    }
 }
 
 void MainUI::renderSystems(AppContext& ctx) {
-    ImGui::Text("19 systemes pris en charge par l'architecture PNDX RETRO");
-    ImGui::TextDisabled("Dossier des cores: %s (extension attendue: %s)",
-                        ctx.config.coresDirectory.c_str(),
-                        emulation::CoreManager::nativeCoreExtension().c_str());
-    if (ImGui::Button("Rescanner les cores Libretro")) {
+    ImGui::Text("19 systemes & 16 cores Libretro officiels (%zu detectes)",
+                ctx.coreManager ? ctx.coreManager->installedCores().size() : size_t{0});
+    ImGui::TextDisabled("Dossier utilisateur: %s", ctx.config.coresDirectory.c_str());
+
+    if (ImGui::Button("Installer / Mettre a jour tous les emulateurs (16 cores)", ImVec2(390.0f, 36.0f))) {
+        if (ctx.coreInstaller && ctx.coreManager) {
+            ctx.coreInstaller->startInstallMissing(ctx.config.coresDirectory, ctx.coreManager->installedCores());
+        }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Rescanner les cores", ImVec2(170.0f, 36.0f))) {
         if (ctx.coreManager) ctx.coreManager->scan();
         statusBanner_ = "Scan des cores effectue.";
     }
@@ -395,7 +817,7 @@ void MainUI::renderSystems(AppContext& ctx) {
         ImGui::TableSetupColumn("Console", ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableSetupColumn("Annee", ImGuiTableColumnFlags_WidthFixed, 60.0f);
         ImGui::TableSetupColumn("Compatibilite machine", ImGuiTableColumnFlags_WidthFixed, 175.0f);
-        ImGui::TableSetupColumn("Etat core", ImGuiTableColumnFlags_WidthFixed, 165.0f);
+        ImGui::TableSetupColumn("Etat", ImGuiTableColumnFlags_WidthFixed, 185.0f);
         ImGui::TableSetupColumn("Cores recommandes", ImGuiTableColumnFlags_WidthFixed, 210.0f);
         ImGui::TableHeadersRow();
 
@@ -414,10 +836,13 @@ void MainUI::renderSystems(AppContext& ctx) {
 
             ImGui::TableSetColumnIndex(3);
             const auto installed = ctx.coreManager ? ctx.coreManager->findCoreForSystem(sys.id) : std::nullopt;
-            if (installed) {
-                ImGui::TextColored(PndxPalette::StatusGreen, "Installe (%s)", installed->libraryName.c_str());
+            const bool missingBios = systemNeedsRequiredBiosMissing(sys.id, ctx.biosManager);
+            if (!installed) {
+                ImGui::TextColored(PndxPalette::StatusYellow, "Core absent");
+            } else if (missingBios) {
+                ImGui::TextColored(PndxPalette::AccentAmber, "Pret (BIOS requis)");
             } else {
-                ImGui::TextColored(PndxPalette::TextMuted, "Non installe");
+                ImGui::TextColored(PndxPalette::StatusGreen, "PRET (%s)", installed->libraryName.c_str());
             }
 
             ImGui::TableSetColumnIndex(4);
@@ -452,7 +877,7 @@ void MainUI::renderControllers(AppContext& ctx) {
     }
 
     ImGui::Separator();
-    ImGui::Text("Peripheriques permanents: Clavier + Souris (navigation ImGui active)");
+    ImGui::Text("Clavier actif: Fleches (D-Pad), Z/X/A/S (B/A/Y/X), Q/W (L/R), Entree (Start), Tab (Select), ESC (Menu PS4)");
     ImGui::Spacing();
 
     if (!ctx.inputManager || ctx.inputManager->controllers().empty()) {
@@ -463,7 +888,7 @@ void MainUI::renderControllers(AppContext& ctx) {
 
     for (const auto& pad : ctx.inputManager->controllers()) {
         ImGui::BeginChild(("Pad_" + std::to_string(pad.instanceId)).c_str(), ImVec2(0.0f, 175.0f), true);
-        ImGui::TextColored(PndxPalette::AccentCyan, "%s [%s]", pad.name.c_str(), pad.brand.c_str());
+        ImGui::TextColored(PndxPalette::AccentGlow, "%s [%s]", pad.name.c_str(), pad.brand.c_str());
         ImGui::SameLine();
         ImGui::TextDisabled("GUID: %s | Deadzone: %.2f", pad.guid.c_str(), pad.deadzone);
 
@@ -592,7 +1017,7 @@ void MainUI::renderPerformanceCenter(AppContext& ctx) {
     ImGui::Separator();
     ImGui::Spacing();
 
-    ImGui::TextColored(PndxPalette::AccentCyan, "PNDX SMART OPTIMIZER — Profils adaptatifs");
+    ImGui::TextColored(PndxPalette::AccentGlow, "PNDX SMART OPTIMIZER — Profils adaptatifs");
     const core::OptimizerProfile profiles[] = {
         core::OptimizerProfile::Eco,
         core::OptimizerProfile::Balanced,
@@ -690,8 +1115,6 @@ void MainUI::renderSettings(AppContext& ctx) {
                 }
             }
 
-            ImGui::Spacing();
-            ImGui::TextDisabled("Fonctions planifiees (Phases 3-5): telechargement de jaquettes, runner plein ecran in-app, auto-update.");
             ImGui::EndTabItem();
         }
 

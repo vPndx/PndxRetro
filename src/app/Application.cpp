@@ -4,7 +4,9 @@
 #include "core/Config.hpp"
 #include "core/Logger.hpp"
 #include "core/SystemCatalog.hpp"
+#include "emulation/CoreInstaller.hpp"
 #include "emulation/CoreManager.hpp"
+#include "emulation/EmulatorRunner.hpp"
 #include "input/InputManager.hpp"
 #include "library/GameLibrary.hpp"
 #include "optimizer/HardwareProbe.hpp"
@@ -65,7 +67,11 @@ int Application::runDiagnostics(const std::string& customRoot) {
               << " (" << opt.internalResolutionScale << "x, VSync=" << (opt.vsync ? "ON" : "OFF")
               << ", Latence=" << opt.audioLatencyMs << "ms)\n";
     std::cout << "Dossier Config   : " << paths.configDir << "\n";
-    std::cout << "Dossier Cores    : " << cfg.coresDirectory << " (" << coreMgr.installedCores().size() << " detecte(s))\n";
+    std::cout << "Dossier Cores    : " << cfg.coresDirectory << " (et " << emulation::CoreManager::executableCoresDirectory()
+              << ") -> " << coreMgr.installedCores().size() << " core(s) detecte(s)\n";
+    for (const auto& c : coreMgr.installedCores()) {
+        std::cout << "  - " << c.libraryName << " (" << c.libraryVersion << ") [" << c.filePath << "]\n";
+    }
     std::cout << "Dossier BIOS     : " << cfg.biosDirectory << " (" << biosMgr.countPresent() << " present(s), "
               << biosMgr.countMissingRequired() << " requis manquant(s))\n";
     std::cout << "Systemes supportes : " << core::SystemCatalog::all().size() << "\n";
@@ -147,6 +153,8 @@ int Application::runGui(bool smokeUiMode, const std::string& customRoot) {
     gameLib.load();
     emulation::CoreManager coreMgr(ctx.config.coresDirectory);
     coreMgr.scan();
+    emulation::CoreInstaller coreInstaller;
+    emulation::EmulatorRunner runner;
     bios::BiosManager biosMgr(ctx.config.biosDirectory);
     biosMgr.scan();
     input::InputManager inputMgr;
@@ -155,15 +163,20 @@ int Application::runGui(bool smokeUiMode, const std::string& customRoot) {
 
     ctx.library = &gameLib;
     ctx.coreManager = &coreMgr;
+    ctx.coreInstaller = &coreInstaller;
+    ctx.runner = &runner;
     ctx.biosManager = &biosMgr;
     ctx.inputManager = &inputMgr;
+    ctx.renderer = renderer;
+    ctx.mainWindow = window;
 
     ui::MainUI mainUi;
     mainUi.initialize(ctx);
 
     bool running = true;
     int frameCount = 0;
-    auto lastTime = std::chrono::steady_clock::now();
+    const auto startTime = std::chrono::steady_clock::now();
+    auto lastTime = startTime;
 
     while (running) {
         SDL_Event event{};
@@ -173,30 +186,54 @@ int Application::runGui(bool smokeUiMode, const std::string& customRoot) {
             if (event.type == SDL_QUIT) {
                 running = false;
             }
-            if (event.type == SDL_WINDOWEVENT &&
-                event.window.event == SDL_WINDOWEVENT_CLOSE &&
-                event.window.windowID == SDL_GetWindowID(window)) {
-                running = false;
+            if (event.type == SDL_WINDOWEVENT && event.window.event == SDL_WINDOWEVENT_CLOSE) {
+                if (runner.hwWindow() && event.window.windowID == SDL_GetWindowID(runner.hwWindow())) {
+                    runner.stop();
+                } else if (event.window.windowID == SDL_GetWindowID(window)) {
+                    running = false;
+                }
+            }
+            if (event.type == SDL_KEYDOWN && event.key.repeat == 0) {
+                mainUi.handleNavigationKey(event.key.keysym.sym, ctx);
             }
         }
 
         inputMgr.poll();
 
+        if (runner.isRunning() && !runner.isPaused()) {
+            runner.tick(ctx.config, &inputMgr);
+        }
+
         const auto now = std::chrono::steady_clock::now();
         const float dt = std::chrono::duration<float>(now - lastTime).count();
         lastTime = now;
         ctx.currentFps = (dt > 0.0001f) ? (1.0f / dt) : 60.0f;
+        ctx.elapsedSeconds = std::chrono::duration<float>(now - startTime).count();
 
         ImGui_ImplSDLRenderer2_NewFrame();
         ImGui_ImplSDL2_NewFrame();
         ImGui::NewFrame();
 
+        if (!runner.isRunning() || runner.usesHwWindow()) {
+            const bool ecoMode = (ctx.config.optimizerProfile == core::OptimizerProfile::Eco);
+            ui::Theme::renderPs4WaveBackground(ctx.elapsedSeconds, ecoMode);
+        }
+
         mainUi.render(ctx);
 
         ImGui::Render();
         SDL_RenderSetScale(renderer, io.DisplayFramebufferScale.x, io.DisplayFramebufferScale.y);
-        SDL_SetRenderDrawColor(renderer, 11, 15, 23, 255);
+        SDL_SetRenderDrawColor(renderer, 5, 17, 38, 255);
         SDL_RenderClear(renderer);
+
+        if (runner.isRunning() && !runner.usesHwWindow()) {
+            int outW = 0;
+            int outH = 0;
+            SDL_GetRendererOutputSize(renderer, &outW, &outH);
+            const bool smooth = (ctx.config.optimizerProfile != core::OptimizerProfile::Eco);
+            runner.renderVideo(renderer, outW, outH, smooth);
+        }
+
         ImGui_ImplSDLRenderer2_RenderDrawData(ImGui::GetDrawData(), renderer);
         SDL_RenderPresent(renderer);
 
@@ -206,6 +243,8 @@ int Application::runGui(bool smokeUiMode, const std::string& customRoot) {
         }
     }
 
+    runner.stop();
+    coreInstaller.wait();
     core::ConfigManager::save(paths.configFile, ctx.config);
     inputMgr.shutdown();
 

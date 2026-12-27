@@ -140,7 +140,8 @@ bool InputManager::saveProfiles() const {
 }
 
 bool InputManager::loadProfiles() {
-    if (profilesFilePath_.empty() || !fs::exists(profilesFilePath_)) {
+    std::error_code ec;
+    if (profilesFilePath_.empty() || !fs::exists(profilesFilePath_, ec)) {
         return false;
     }
     try {

@@ -65,7 +65,8 @@ void GameLibrary::setLibraryFilePath(const std::string& path) {
 
 bool GameLibrary::load() {
     games_.clear();
-    if (libraryFilePath_.empty() || !fs::exists(libraryFilePath_)) {
+    std::error_code ec;
+    if (libraryFilePath_.empty() || !fs::exists(libraryFilePath_, ec)) {
         return false;
     }
 

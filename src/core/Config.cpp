@@ -11,7 +11,8 @@ namespace pndx::core {
 
 AppConfig ConfigManager::load(const std::string& configFilePath, const AppConfig& defaults) {
     AppConfig cfg = defaults;
-    if (configFilePath.empty() || !fs::exists(configFilePath)) {
+    std::error_code ec;
+    if (configFilePath.empty() || !fs::exists(configFilePath, ec)) {
         return cfg;
     }
 

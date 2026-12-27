@@ -2,9 +2,11 @@
 #include "core/Logger.hpp"
 #include "core/SystemCatalog.hpp"
 
+#include <SDL.h>
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
+#include <unordered_set>
 
 namespace fs = std::filesystem;
 
@@ -38,29 +40,63 @@ std::string CoreManager::nativeCoreExtension() {
 #endif
 }
 
+std::string CoreManager::executableCoresDirectory() {
+    char* base = SDL_GetBasePath();
+    if (!base) {
+        return {};
+    }
+    fs::path p(base);
+    SDL_free(base);
+    return (p / "cores").string();
+}
+
 void CoreManager::scan() {
+    std::vector<std::string> dirs;
+    if (!coresDirectory_.empty()) {
+        dirs.push_back(coresDirectory_);
+    }
+    const std::string bundled = executableCoresDirectory();
+    if (!bundled.empty() && bundled != coresDirectory_) {
+        dirs.push_back(bundled);
+    }
+    scanDirectories(dirs);
+}
+
+void CoreManager::scanDirectories(const std::vector<std::string>& directories) {
     installedCores_.clear();
-    if (coresDirectory_.empty()) {
-        return;
-    }
-
-    std::error_code ec;
-    const fs::path dir(coresDirectory_);
-    if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) {
-        return;
-    }
-
+    std::unordered_set<std::string> seenStems;
     const std::string expectedExt = nativeCoreExtension();
-    for (const auto& entry : fs::directory_iterator(dir, ec)) {
-        if (!entry.is_regular_file(ec)) {
+
+    for (const auto& dirStr : directories) {
+        if (dirStr.empty()) continue;
+
+        std::error_code ec;
+        const fs::path dir(dirStr);
+        if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) {
             continue;
         }
-        const std::string ext = toLowerAscii(entry.path().extension().string());
-        if (ext != expectedExt) {
-            continue;
-        }
-        if (auto meta = LibretroHost::inspectCore(entry.path().string())) {
-            installedCores_.push_back(std::move(*meta));
+
+        for (const auto& entry : fs::directory_iterator(dir, ec)) {
+            if (!entry.is_regular_file(ec)) {
+                continue;
+            }
+            const std::string ext = toLowerAscii(entry.path().extension().string());
+            if (ext != expectedExt) {
+                continue;
+            }
+            const std::string stemLower = toLowerAscii(entry.path().stem().string());
+            if (seenStems.count(stemLower)) {
+                continue;
+            }
+            if (auto meta = LibretroHost::inspectCore(entry.path().string())) {
+                seenStems.insert(stemLower);
+                installedCores_.push_back(std::move(*meta));
+            } else {
+                core::Logger::instance().warn(
+                    "CoreManager",
+                    "Core non inspectable (ignore): " + entry.path().filename().string()
+                );
+            }
         }
     }
 
@@ -76,7 +112,6 @@ std::optional<CoreMetadata> CoreManager::findCoreForSystem(const std::string& sy
         return std::nullopt;
     }
 
-    // First match recommended core filenames / library names
     for (const auto& rec : sysOpt->recommendedCores) {
         const std::string recLower = toLowerAscii(rec);
         for (const auto& core : installedCores_) {
@@ -89,7 +124,6 @@ std::optional<CoreMetadata> CoreManager::findCoreForSystem(const std::string& sy
         }
     }
 
-    // Fallback: match by supported extensions
     for (const auto& core : installedCores_) {
         for (const auto& coreExt : core.validExtensions) {
             for (const auto& sysExt : sysOpt->extensions) {

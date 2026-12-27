@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdarg>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -123,6 +125,9 @@ std::optional<CoreMetadata> LibretroHost::inspectCore(const std::string& corePat
 bool LibretroHost::loadCore(const std::string& corePath) {
     unload();
     lastError_.clear();
+    hwRender_ = pndx_retro_hw_render_callback{};
+    pixelFormat_ = PNDX_RETRO_PIXEL_FORMAT_0RGB1555;
+    newFrameReady_ = false;
 
     handle_ = openDynamicLib(corePath, lastError_);
     if (!handle_) {
@@ -147,10 +152,12 @@ bool LibretroHost::loadCore(const std::string& corePath) {
         loadSymbol(handle_, "retro_run", sym_.retro_run) &&
         loadSymbol(handle_, "retro_reset", sym_.retro_reset);
 
-    // Optional serialization symbols
     loadSymbol(handle_, "retro_serialize_size", sym_.retro_serialize_size);
     loadSymbol(handle_, "retro_serialize", sym_.retro_serialize);
     loadSymbol(handle_, "retro_unserialize", sym_.retro_unserialize);
+    loadSymbol(handle_, "retro_get_memory_data", sym_.retro_get_memory_data);
+    loadSymbol(handle_, "retro_get_memory_size", sym_.retro_get_memory_size);
+    loadSymbol(handle_, "retro_set_controller_port_device", sym_.retro_set_controller_port_device);
 
     if (!ok) {
         lastError_ = "Symboles Libretro obligatoires manquants dans " + corePath;
@@ -225,7 +232,7 @@ bool LibretroHost::loadGame(const std::string& romPath) {
 
     ActiveHostGuard guard(this);
     if (!sym_.retro_load_game(&gameInfo)) {
-        lastError_ = "retro_load_game a refuse le fichier: " + romPath;
+        lastError_ = "Le core '" + metadata_.libraryName + "' n'a pas pu charger ce jeu (format/BIOS manquant).";
         return false;
     }
     sym_.retro_get_system_av_info(&avInfo_);
@@ -274,6 +281,40 @@ bool LibretroHost::unserializeState(const std::vector<uint8_t>& state) {
     return sym_.retro_unserialize(state.data(), state.size());
 }
 
+std::vector<uint8_t> LibretroHost::getSaveRam() const {
+    if (!coreInitialized_ || !gameLoaded_ || !sym_.retro_get_memory_data || !sym_.retro_get_memory_size) {
+        return {};
+    }
+    const size_t sz = sym_.retro_get_memory_size(PNDX_RETRO_MEMORY_SAVE_RAM);
+    const void* ptr = sym_.retro_get_memory_data(PNDX_RETRO_MEMORY_SAVE_RAM);
+    if (!ptr || sz == 0) {
+        return {};
+    }
+    const auto* bytes = static_cast<const uint8_t*>(ptr);
+    return std::vector<uint8_t>(bytes, bytes + sz);
+}
+
+bool LibretroHost::setSaveRam(const std::vector<uint8_t>& data) {
+    if (!coreInitialized_ || !gameLoaded_ || !sym_.retro_get_memory_data || !sym_.retro_get_memory_size || data.empty()) {
+        return false;
+    }
+    const size_t sz = sym_.retro_get_memory_size(PNDX_RETRO_MEMORY_SAVE_RAM);
+    void* ptr = sym_.retro_get_memory_data(PNDX_RETRO_MEMORY_SAVE_RAM);
+    if (!ptr || sz == 0) {
+        return false;
+    }
+    const size_t toCopy = std::min(sz, data.size());
+    std::memcpy(ptr, data.data(), toCopy);
+    return true;
+}
+
+void LibretroHost::setControllerPortDevice(unsigned port, unsigned device) {
+    if (coreInitialized_ && sym_.retro_set_controller_port_device) {
+        ActiveHostGuard guard(this);
+        sym_.retro_set_controller_port_device(port, device);
+    }
+}
+
 void LibretroHost::unload() {
     if (coreInitialized_) {
         ActiveHostGuard guard(this);
@@ -286,6 +327,8 @@ void LibretroHost::unload() {
     }
     gameLoaded_ = false;
     coreInitialized_ = false;
+    newFrameReady_ = false;
+    hwRender_ = pndx_retro_hw_render_callback{};
     loadedRomBuffer_.clear();
     sym_ = Symbols{};
     if (handle_) {
@@ -297,6 +340,37 @@ void LibretroHost::unload() {
 void LibretroHost::setSystemDirectory(const std::string& dir) { systemDir_ = dir; }
 void LibretroHost::setSaveDirectory(const std::string& dir) { saveDir_ = dir; }
 void LibretroHost::setInputProvider(InputStateProvider provider) { inputProvider_ = std::move(provider); }
+void LibretroHost::setAudioCallback(AudioBatchCallback callback) { audioCallback_ = std::move(callback); }
+
+void LibretroHost::setHwCallbacks(pndx_retro_hw_get_current_framebuffer_t getFramebufferFn,
+                                  pndx_retro_hw_get_proc_address_t getProcAddressFn) {
+    hwGetFramebuffer_ = getFramebufferFn;
+    hwGetProcAddress_ = getProcAddressFn;
+    if (hwRender_.context_type != PNDX_RETRO_HW_CONTEXT_NONE) {
+        hwRender_.get_current_framebuffer = hwGetFramebuffer_;
+        hwRender_.get_proc_address = hwGetProcAddress_;
+    }
+}
+
+void LibretroHost::triggerHwContextReset() {
+    if (hwRender_.context_reset) {
+        ActiveHostGuard guard(this);
+        hwRender_.context_reset();
+    }
+}
+
+void LibretroHost::triggerHwContextDestroy() {
+    if (hwRender_.context_destroy) {
+        ActiveHostGuard guard(this);
+        hwRender_.context_destroy();
+    }
+}
+
+bool LibretroHost::consumeNewFrame() {
+    if (!newFrameReady_) return false;
+    newFrameReady_ = false;
+    return true;
+}
 
 bool LibretroHost::handleEnvironment(unsigned cmd, void* data) {
     switch (cmd) {
@@ -339,13 +413,64 @@ bool LibretroHost::handleEnvironment(unsigned cmd, void* data) {
         case PNDX_RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:
             if (data) *static_cast<bool*>(data) = false;
             return true;
+        case PNDX_RETRO_ENVIRONMENT_GET_VARIABLE:
+            if (data) {
+                auto* var = static_cast<pndx_retro_variable*>(data);
+                var->value = nullptr;
+            }
+            return false;
+        case PNDX_RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION:
+            if (data) {
+                *static_cast<unsigned*>(data) = 0;
+                return true;
+            }
+            return false;
+        case PNDX_RETRO_ENVIRONMENT_GET_LOG_INTERFACE:
+            if (data) {
+                auto* cb = static_cast<pndx_retro_log_callback*>(data);
+                cb->log = &LibretroHost::cbLogPrintf;
+                return true;
+            }
+            return false;
+        case PNDX_RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER:
+            if (data) {
+                *static_cast<pndx_retro_hw_context_type*>(data) = PNDX_RETRO_HW_CONTEXT_OPENGL_CORE;
+                return true;
+            }
+            return false;
+        case PNDX_RETRO_ENVIRONMENT_SET_HW_RENDER:
+            if (data) {
+                auto* cb = static_cast<pndx_retro_hw_render_callback*>(data);
+                if (cb->context_type == PNDX_RETRO_HW_CONTEXT_OPENGL ||
+                    cb->context_type == PNDX_RETRO_HW_CONTEXT_OPENGL_CORE) {
+                    cb->get_current_framebuffer = hwGetFramebuffer_;
+                    cb->get_proc_address = hwGetProcAddress_;
+                    hwRender_ = *cb;
+                    return true;
+                }
+            }
+            return false;
+        case PNDX_RETRO_ENVIRONMENT_SET_ROTATION:
+        case PNDX_RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS:
+        case PNDX_RETRO_ENVIRONMENT_SET_VARIABLES:
+        case PNDX_RETRO_ENVIRONMENT_SET_MESSAGE:
+            return true;
         default:
             return false;
     }
 }
 
 void LibretroHost::handleVideoRefresh(const void* data, unsigned width, unsigned height, size_t pitch) {
-    if (!data || width == 0 || height == 0 || pitch == 0) {
+    if (width == 0 || height == 0) {
+        return;
+    }
+    if (data == PNDX_RETRO_HW_FRAME_BUFFER_VALID) {
+        lastFrame_.width = width;
+        lastFrame_.height = height;
+        newFrameReady_ = true;
+        return;
+    }
+    if (!data || pitch == 0) {
         return;
     }
     lastFrame_.width = width;
@@ -354,16 +479,24 @@ void LibretroHost::handleVideoRefresh(const void* data, unsigned width, unsigned
     lastFrame_.pixelFormat = pixelFormat_;
     lastFrame_.pixels.resize(static_cast<size_t>(height) * pitch);
     std::memcpy(lastFrame_.pixels.data(), data, lastFrame_.pixels.size());
+    newFrameReady_ = true;
 }
 
 void LibretroHost::handleAudioSample(int16_t left, int16_t right) {
     lastAudioSamples_.push_back(left);
     lastAudioSamples_.push_back(right);
+    if (audioCallback_) {
+        const int16_t frame[2] = {left, right};
+        audioCallback_(frame, 1);
+    }
 }
 
 size_t LibretroHost::handleAudioBatch(const int16_t* data, size_t frames) {
     if (data && frames > 0) {
         lastAudioSamples_.insert(lastAudioSamples_.end(), data, data + frames * 2);
+        if (audioCallback_) {
+            audioCallback_(data, frames);
+        }
     }
     return frames;
 }
@@ -399,6 +532,29 @@ void LibretroHost::cbInputPoll() {
 
 int16_t LibretroHost::cbInputState(unsigned port, unsigned device, unsigned index, unsigned id) {
     return t_activeHost ? t_activeHost->handleInputState(port, device, index, id) : 0;
+}
+
+void LibretroHost::cbLogPrintf(enum pndx_retro_log_level level, const char* fmt, ...) {
+    if (!fmt) return;
+    char buf[1024]{};
+    va_list args;
+    va_start(args, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+
+    std::string msg(buf);
+    while (!msg.empty() && (msg.back() == '\n' || msg.back() == '\r')) {
+        msg.pop_back();
+    }
+    if (msg.empty()) return;
+
+    auto& logger = core::Logger::instance();
+    switch (level) {
+        case PNDX_RETRO_LOG_DEBUG: logger.debug("Core", msg); break;
+        case PNDX_RETRO_LOG_INFO:  logger.info("Core", msg); break;
+        case PNDX_RETRO_LOG_WARN:  logger.warn("Core", msg); break;
+        case PNDX_RETRO_LOG_ERROR: logger.error("Core", msg); break;
+    }
 }
 
 } // namespace pndx::emulation
